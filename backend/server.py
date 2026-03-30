@@ -68,6 +68,7 @@ class FileAnalysisRequest(BaseModel):
     mime_type: str
     size: int
     content_base64: Optional[str] = None  # Base64 content for documents
+    content_text: Optional[str] = None  # Plain text content (for text files or transcriptions)
     original_path: str
 
 class FileAnalysisResponse(BaseModel):
@@ -108,7 +109,7 @@ def get_file_type(mime_type: str) -> str:
     else:
         return 'other'
 
-async def analyze_with_claude(file_name: str, file_type: str, content_preview: str = None, categories: List[str] = None) -> dict:
+async def analyze_with_claude(file_name: str, file_type: str, content_text: str = None, categories: List[str] = None, is_transcription: bool = False) -> dict:
     """Use Claude to analyze file content and suggest category"""
     try:
         api_key = os.environ.get('EMERGENT_LLM_KEY')
@@ -116,26 +117,56 @@ async def analyze_with_claude(file_name: str, file_type: str, content_preview: s
             logger.error("EMERGENT_LLM_KEY not found")
             return {"category": "Other", "summary": "Unable to analyze - API key missing", "confidence": 0.0}
         
+        # Different system messages based on whether we have actual content
+        if content_text and len(content_text.strip()) > 10:
+            system_msg = """You are a smart file organizer AI. Your job is to analyze file content and suggest the best category for organization.
+
+You must respond ONLY with valid JSON in this exact format:
+{"category": "category_name", "summary": "1-2 sentence summary of ACTUAL content", "confidence": 0.85}
+
+IMPORTANT: 
+- The summary must describe the ACTUAL content provided, not guess based on filename
+- Be specific about what the content is about
+- If it's a transcription, summarize what was said/discussed
+- Confidence should be high (0.8-1.0) when you have actual content to analyze"""
+        else:
+            system_msg = """You are a smart file organizer AI. Analyze files based on filename only when no content is available.
+
+You must respond ONLY with valid JSON in this exact format:
+{"category": "category_name", "summary": "Brief description based on filename", "confidence": 0.3}
+
+IMPORTANT:
+- When you only have a filename, keep confidence LOW (0.2-0.4)
+- Summary should indicate this is based on filename only
+- Be honest that you cannot determine actual content"""
+        
         chat = LlmChat(
             api_key=api_key,
             session_id=f"file-analysis-{uuid.uuid4()}",
-            system_message="""You are a smart file organizer AI. Your job is to analyze files and suggest the best category for organization.
-            
-You must respond ONLY with valid JSON in this exact format:
-{"category": "category_name", "summary": "1-2 sentence summary", "confidence": 0.85}
-
-Available categories are provided in the user message. Choose the most appropriate one.
-For the summary, be concise and descriptive about what the file likely contains.
-Confidence should be between 0.0 and 1.0 based on how certain you are."""
+            system_message=system_msg
         ).with_model("anthropic", "claude-sonnet-4-5-20250929")
         
         available_categories = categories if categories else ["Work", "Personal", "Taxes", "Auto", "Medical", "Travel", "Finance", "Other"]
         
-        prompt = f"""Analyze this file and suggest a category:
+        if content_text and len(content_text.strip()) > 10:
+            content_type = "Audio transcription" if is_transcription else "File content"
+            prompt = f"""Analyze this file and suggest a category:
 
 File name: {file_name}
 File type: {file_type}
-{f'Content preview: {content_preview[:2000]}' if content_preview else ''}
+
+{content_type}:
+{content_text[:4000]}
+
+Available categories: {', '.join(available_categories)}
+
+Provide a summary of the ACTUAL content above. Respond with JSON only."""
+        else:
+            prompt = f"""Analyze this file based on filename only:
+
+File name: {file_name}
+File type: {file_type}
+Note: No content available - analysis based on filename only.
 
 Available categories: {', '.join(available_categories)}
 
@@ -216,16 +247,22 @@ async def analyze_file(request: FileAnalysisRequest):
     categories = await db.categories.find().to_list(100)
     category_names = [cat['name'] for cat in categories] if categories else None
     
-    # Decode content if provided
-    content_preview = None
-    if request.content_base64 and file_type == 'document':
+    # Determine content to analyze
+    content_text = None
+    is_transcription = False
+    
+    # Priority: content_text (direct text/transcription) > content_base64 (decoded)
+    if request.content_text and len(request.content_text.strip()) > 10:
+        content_text = request.content_text
+        is_transcription = file_type == 'audio'
+    elif request.content_base64:
         try:
-            content_preview = base64.b64decode(request.content_base64).decode('utf-8', errors='ignore')
+            content_text = base64.b64decode(request.content_base64).decode('utf-8', errors='ignore')
         except:
-            content_preview = None
+            content_text = None
     
     # Analyze with Claude
-    analysis = await analyze_with_claude(request.name, file_type, content_preview, category_names)
+    analysis = await analyze_with_claude(request.name, file_type, content_text, category_names, is_transcription)
     
     # Save file metadata
     file_meta = FileMetadata(

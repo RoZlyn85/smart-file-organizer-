@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   View,
   Text,
@@ -7,6 +7,7 @@ import {
   ScrollView,
   ActivityIndicator,
   Alert,
+  Platform,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -15,6 +16,22 @@ import * as FileSystem from 'expo-file-system';
 import { useRouter } from 'expo-router';
 
 const BACKEND_URL = process.env.EXPO_PUBLIC_BACKEND_URL;
+
+// Whisper transcription - only import on native platforms
+let useSpeechToText: any = null;
+let AudioContext: any = null;
+
+// Try to import Whisper libraries (will fail on web)
+if (Platform.OS !== 'web') {
+  try {
+    const executorch = require('react-native-executorch');
+    const audioApi = require('react-native-audio-api');
+    useSpeechToText = executorch.useSpeechToText;
+    AudioContext = audioApi.AudioContext;
+  } catch (e) {
+    console.log('Whisper libraries not available:', e);
+  }
+}
 
 interface SelectedFile {
   name: string;
@@ -36,7 +53,17 @@ export default function OrganizeScreen() {
   const router = useRouter();
   const [selectedFiles, setSelectedFiles] = useState<SelectedFile[]>([]);
   const [analyzing, setAnalyzing] = useState(false);
+  const [currentFile, setCurrentFile] = useState<string>('');
   const [results, setResults] = useState<AnalysisResult[]>([]);
+  const [whisperReady, setWhisperReady] = useState(false);
+
+  // Initialize Whisper if available
+  useEffect(() => {
+    if (useSpeechToText && Platform.OS !== 'web') {
+      // Whisper will be initialized when needed
+      setWhisperReady(true);
+    }
+  }, []);
 
   const pickFiles = async () => {
     try {
@@ -66,6 +93,56 @@ export default function OrganizeScreen() {
     setSelectedFiles((prev) => prev.filter((_, i) => i !== index));
   };
 
+  // Transcribe audio file using Whisper (on-device)
+  const transcribeAudio = async (uri: string): Promise<string | null> => {
+    if (!useSpeechToText || !AudioContext || Platform.OS === 'web') {
+      console.log('Whisper not available on this platform');
+      return null;
+    }
+
+    try {
+      // Create audio context at 16kHz (Whisper requirement)
+      const audioContext = new AudioContext({ sampleRate: 16000 });
+      
+      // Decode the audio file
+      const audioBuffer = await audioContext.decodeAudioDataSource(uri);
+      if (!audioBuffer) {
+        console.log('Could not decode audio');
+        return null;
+      }
+
+      // Get waveform data
+      const waveform = Array.from(audioBuffer.getChannelData(0));
+
+      // Initialize Whisper and transcribe
+      const whisper = useSpeechToText({ modelName: 'whisper' });
+      const transcription = await whisper.transcribe(waveform);
+      
+      return transcription || null;
+    } catch (error) {
+      console.error('Whisper transcription error:', error);
+      return null;
+    }
+  };
+
+  // Read text file content
+  const readTextContent = async (uri: string, mimeType: string): Promise<string | null> => {
+    try {
+      // For plain text files, read as UTF-8
+      if (mimeType.includes('text/plain') || mimeType.includes('text/') || 
+          uri.endsWith('.txt') || uri.endsWith('.md') || uri.endsWith('.csv')) {
+        const content = await FileSystem.readAsStringAsync(uri, {
+          encoding: FileSystem.EncodingType.UTF8,
+        });
+        return content;
+      }
+      return null;
+    } catch (error) {
+      console.error('Error reading text file:', error);
+      return null;
+    }
+  };
+
   const analyzeFiles = async () => {
     if (selectedFiles.length === 0) {
       Alert.alert('No Files', 'Please select files to analyze.');
@@ -77,22 +154,35 @@ export default function OrganizeScreen() {
 
     try {
       for (const file of selectedFiles) {
-        let contentBase64 = null;
+        setCurrentFile(file.name);
+        
+        let contentText: string | null = null;
+        let contentBase64: string | null = null;
 
-        // For documents, try to read content
-        if (
-          file.mimeType.includes('text') ||
-          file.mimeType.includes('pdf') ||
-          file.mimeType.includes('document')
-        ) {
+        // Determine file type and extract content accordingly
+        const isAudio = file.mimeType.startsWith('audio/') || 
+                       file.mimeType === 'video/mp4' || // Often audio in .mp4
+                       file.name.match(/\.(mp3|aac|wav|m4a|ogg|flac)$/i);
+        
+        const isTextFile = file.mimeType.includes('text/') ||
+                          file.name.match(/\.(txt|md|csv|log|json|xml)$/i);
+
+        if (isAudio && whisperReady) {
+          // Transcribe audio using on-device Whisper
+          setCurrentFile(`Transcribing: ${file.name}`);
+          contentText = await transcribeAudio(file.uri);
+        } else if (isTextFile) {
+          // Read text file content directly
+          contentText = await readTextContent(file.uri, file.mimeType);
+        } else if (file.mimeType.includes('pdf') || file.mimeType.includes('document')) {
+          // For PDFs and documents, try base64 (Claude can sometimes extract text)
           try {
             const content = await FileSystem.readAsStringAsync(file.uri, {
               encoding: FileSystem.EncodingType.Base64,
             });
-            // Only send first 10KB to avoid large payloads
-            contentBase64 = content.substring(0, 10000);
+            contentBase64 = content.substring(0, 15000);
           } catch (e) {
-            console.log('Could not read file content:', e);
+            console.log('Could not read document:', e);
           }
         }
 
@@ -106,6 +196,7 @@ export default function OrganizeScreen() {
             mime_type: file.mimeType,
             size: file.size,
             original_path: file.uri,
+            content_text: contentText,
             content_base64: contentBase64,
           }),
         });
@@ -127,6 +218,7 @@ export default function OrganizeScreen() {
       }
 
       setResults(analysisResults);
+      setCurrentFile('');
 
       // Navigate to confirmation screen with results
       if (analysisResults.length > 0) {
@@ -140,6 +232,7 @@ export default function OrganizeScreen() {
       Alert.alert('Error', 'Failed to analyze files. Please check your connection and try again.');
     } finally {
       setAnalyzing(false);
+      setCurrentFile('');
     }
   };
 
@@ -237,12 +330,29 @@ export default function OrganizeScreen() {
             <Text style={styles.infoTitle}>How it works</Text>
             <Text style={styles.infoText}>
               1. Select files from your device{"\n"}
-              2. AI analyzes content and suggests categories{"\n"}
-              3. Review and confirm organization{"\n"}
-              4. Files are moved/copied to folders
+              2. Text files are read directly{"\n"}
+              3. Audio files are transcribed on-device (Whisper){"\n"}
+              4. AI summarizes content and suggests categories{"\n"}
+              5. Review and confirm before organizing
             </Text>
           </View>
         </View>
+
+        {/* Whisper Status */}
+        {Platform.OS !== 'web' && (
+          <View style={styles.whisperCard}>
+            <Ionicons 
+              name={whisperReady ? "checkmark-circle" : "alert-circle"} 
+              size={20} 
+              color={whisperReady ? "#10b981" : "#f59e0b"} 
+            />
+            <Text style={styles.whisperText}>
+              {whisperReady 
+                ? "On-device audio transcription ready" 
+                : "Audio transcription requires native build"}
+            </Text>
+          </View>
+        )}
       </ScrollView>
 
       {/* Analyze Button */}
@@ -255,10 +365,17 @@ export default function OrganizeScreen() {
             activeOpacity={0.8}
           >
             {analyzing ? (
-              <>
+              <View style={styles.analyzeButtonContent}>
                 <ActivityIndicator color="#fff" style={{ marginRight: 8 }} />
-                <Text style={styles.analyzeButtonText}>Analyzing...</Text>
-              </>
+                <View>
+                  <Text style={styles.analyzeButtonText}>Analyzing...</Text>
+                  {currentFile ? (
+                    <Text style={styles.currentFileText} numberOfLines={1}>
+                      {currentFile}
+                    </Text>
+                  ) : null}
+                </View>
+              </View>
             ) : (
               <>
                 <Ionicons name="sparkles" size={20} color="#fff" />
@@ -424,6 +541,30 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: '600',
     color: '#fff',
+    marginLeft: 8,
+  },
+  analyzeButtonContent: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  currentFileText: {
+    fontSize: 12,
+    color: '#c7d2fe',
+    marginTop: 2,
+    maxWidth: 200,
+  },
+  whisperCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#1e293b',
+    borderRadius: 8,
+    padding: 12,
+    marginTop: 12,
+    marginBottom: 100,
+  },
+  whisperText: {
+    fontSize: 13,
+    color: '#94a3b8',
     marginLeft: 8,
   },
 });
