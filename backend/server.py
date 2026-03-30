@@ -1,0 +1,373 @@
+from fastapi import FastAPI, APIRouter, HTTPException, UploadFile, File as FastAPIFile
+from dotenv import load_dotenv
+from starlette.middleware.cors import CORSMiddleware
+from motor.motor_asyncio import AsyncIOMotorClient
+import os
+import logging
+from pathlib import Path
+from pydantic import BaseModel, Field
+from typing import List, Optional
+import uuid
+from datetime import datetime
+import base64
+from emergentintegrations.llm.chat import LlmChat, UserMessage
+
+ROOT_DIR = Path(__file__).parent
+load_dotenv(ROOT_DIR / '.env')
+
+# MongoDB connection
+mongo_url = os.environ['MONGO_URL']
+client = AsyncIOMotorClient(mongo_url)
+db = client[os.environ['DB_NAME']]
+
+# Create the main app
+app = FastAPI()
+
+# Create a router with the /api prefix
+api_router = APIRouter(prefix="/api")
+
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+# ============ Models ============
+
+class Category(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    name: str
+    icon: str = "folder"
+    color: str = "#6366f1"
+    is_default: bool = False
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+class CategoryCreate(BaseModel):
+    name: str
+    icon: str = "folder"
+    color: str = "#6366f1"
+
+class FileMetadata(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    name: str
+    mime_type: str
+    size: int
+    original_path: str
+    category_id: Optional[str] = None
+    category_name: Optional[str] = None
+    file_type: str  # document, image, audio, video, archive, other
+    summary: Optional[str] = None
+    ai_suggested_category: Optional[str] = None
+    is_organized: bool = False
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+    organized_at: Optional[datetime] = None
+
+class FileAnalysisRequest(BaseModel):
+    name: str
+    mime_type: str
+    size: int
+    content_base64: Optional[str] = None  # Base64 content for documents
+    original_path: str
+
+class FileAnalysisResponse(BaseModel):
+    file_id: str
+    name: str
+    file_type: str
+    suggested_category: str
+    summary: str
+    confidence: float
+
+class OrganizeConfirmation(BaseModel):
+    file_id: str
+    category_id: str
+    action: str = "move"  # move or copy
+
+class BulkOrganizeRequest(BaseModel):
+    files: List[OrganizeConfirmation]
+
+# ============ Helper Functions ============
+
+def get_file_type(mime_type: str) -> str:
+    """Determine file type category from MIME type"""
+    if mime_type.startswith('image/'):
+        return 'image'
+    elif mime_type.startswith('video/'):
+        return 'video'
+    elif mime_type.startswith('audio/') or mime_type in ['video/mp4', 'audio/aac', 'audio/mpeg', 'audio/wav']:
+        if 'audio' in mime_type:
+            return 'audio'
+        return 'video'
+    elif mime_type in ['application/pdf', 'application/msword', 
+                       'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                       'text/plain', 'text/csv', 'application/rtf']:
+        return 'document'
+    elif mime_type in ['application/zip', 'application/x-rar-compressed', 
+                       'application/x-7z-compressed', 'application/gzip']:
+        return 'archive'
+    else:
+        return 'other'
+
+async def analyze_with_claude(file_name: str, file_type: str, content_preview: str = None, categories: List[str] = None) -> dict:
+    """Use Claude to analyze file content and suggest category"""
+    try:
+        api_key = os.environ.get('EMERGENT_LLM_KEY')
+        if not api_key:
+            logger.error("EMERGENT_LLM_KEY not found")
+            return {"category": "Other", "summary": "Unable to analyze - API key missing", "confidence": 0.0}
+        
+        chat = LlmChat(
+            api_key=api_key,
+            session_id=f"file-analysis-{uuid.uuid4()}",
+            system_message="""You are a smart file organizer AI. Your job is to analyze files and suggest the best category for organization.
+            
+You must respond ONLY with valid JSON in this exact format:
+{"category": "category_name", "summary": "1-2 sentence summary", "confidence": 0.85}
+
+Available categories are provided in the user message. Choose the most appropriate one.
+For the summary, be concise and descriptive about what the file likely contains.
+Confidence should be between 0.0 and 1.0 based on how certain you are."""
+        ).with_model("anthropic", "claude-sonnet-4-5-20250929")
+        
+        available_categories = categories if categories else ["Work", "Personal", "Taxes", "Auto", "Medical", "Travel", "Finance", "Other"]
+        
+        prompt = f"""Analyze this file and suggest a category:
+
+File name: {file_name}
+File type: {file_type}
+{f'Content preview: {content_preview[:2000]}' if content_preview else ''}
+
+Available categories: {', '.join(available_categories)}
+
+Respond with JSON only."""
+        
+        user_message = UserMessage(text=prompt)
+        response = await chat.send_message(user_message)
+        
+        # Parse response
+        import json
+        try:
+            # Try to extract JSON from response
+            response_text = response.strip()
+            if response_text.startswith('```'):
+                response_text = response_text.split('```')[1]
+                if response_text.startswith('json'):
+                    response_text = response_text[4:]
+            result = json.loads(response_text)
+            return result
+        except json.JSONDecodeError:
+            logger.error(f"Failed to parse Claude response: {response}")
+            return {"category": "Other", "summary": f"File: {file_name}", "confidence": 0.5}
+            
+    except Exception as e:
+        logger.error(f"Claude analysis error: {str(e)}")
+        return {"category": "Other", "summary": f"Unable to analyze: {file_name}", "confidence": 0.0}
+
+# ============ Routes ============
+
+@api_router.get("/")
+async def root():
+    return {"message": "Smart File Organizer API", "version": "1.0.0"}
+
+# Categories endpoints
+@api_router.get("/categories", response_model=List[Category])
+async def get_categories():
+    """Get all categories"""
+    categories = await db.categories.find().to_list(100)
+    if not categories:
+        # Create default categories
+        defaults = [
+            Category(name="Work", icon="briefcase", color="#3b82f6", is_default=True),
+            Category(name="Personal", icon="person", color="#8b5cf6", is_default=True),
+            Category(name="Taxes", icon="document-text", color="#10b981", is_default=True),
+            Category(name="Auto", icon="car", color="#f59e0b", is_default=True),
+            Category(name="Medical", icon="medkit", color="#ef4444", is_default=True),
+            Category(name="Travel", icon="airplane", color="#06b6d4", is_default=True),
+            Category(name="Finance", icon="cash", color="#84cc16", is_default=True),
+            Category(name="Other", icon="folder", color="#6b7280", is_default=True),
+        ]
+        for cat in defaults:
+            await db.categories.insert_one(cat.dict())
+        return defaults
+    return [Category(**cat) for cat in categories]
+
+@api_router.post("/categories", response_model=Category)
+async def create_category(category: CategoryCreate):
+    """Create a custom category"""
+    cat_obj = Category(**category.dict())
+    await db.categories.insert_one(cat_obj.dict())
+    return cat_obj
+
+@api_router.delete("/categories/{category_id}")
+async def delete_category(category_id: str):
+    """Delete a custom category"""
+    result = await db.categories.delete_one({"id": category_id, "is_default": False})
+    if result.deleted_count == 0:
+        raise HTTPException(status_code=404, detail="Category not found or is a default category")
+    return {"message": "Category deleted"}
+
+# File analysis endpoints
+@api_router.post("/analyze", response_model=FileAnalysisResponse)
+async def analyze_file(request: FileAnalysisRequest):
+    """Analyze a single file and suggest category"""
+    file_type = get_file_type(request.mime_type)
+    
+    # Get available categories
+    categories = await db.categories.find().to_list(100)
+    category_names = [cat['name'] for cat in categories] if categories else None
+    
+    # Decode content if provided
+    content_preview = None
+    if request.content_base64 and file_type == 'document':
+        try:
+            content_preview = base64.b64decode(request.content_base64).decode('utf-8', errors='ignore')
+        except:
+            content_preview = None
+    
+    # Analyze with Claude
+    analysis = await analyze_with_claude(request.name, file_type, content_preview, category_names)
+    
+    # Save file metadata
+    file_meta = FileMetadata(
+        name=request.name,
+        mime_type=request.mime_type,
+        size=request.size,
+        original_path=request.original_path,
+        file_type=file_type,
+        summary=analysis.get('summary', ''),
+        ai_suggested_category=analysis.get('category', 'Other')
+    )
+    await db.files.insert_one(file_meta.dict())
+    
+    return FileAnalysisResponse(
+        file_id=file_meta.id,
+        name=file_meta.name,
+        file_type=file_type,
+        suggested_category=analysis.get('category', 'Other'),
+        summary=analysis.get('summary', ''),
+        confidence=analysis.get('confidence', 0.5)
+    )
+
+@api_router.post("/analyze/batch", response_model=List[FileAnalysisResponse])
+async def analyze_files_batch(files: List[FileAnalysisRequest]):
+    """Analyze multiple files"""
+    results = []
+    for file_req in files:
+        result = await analyze_file(file_req)
+        results.append(result)
+    return results
+
+# Organization endpoints
+@api_router.post("/organize")
+async def organize_file(confirmation: OrganizeConfirmation):
+    """Confirm and organize a file"""
+    # Get file and category
+    file_doc = await db.files.find_one({"id": confirmation.file_id})
+    if not file_doc:
+        raise HTTPException(status_code=404, detail="File not found")
+    
+    category_doc = await db.categories.find_one({"id": confirmation.category_id})
+    if not category_doc:
+        raise HTTPException(status_code=404, detail="Category not found")
+    
+    # Update file with organization info
+    await db.files.update_one(
+        {"id": confirmation.file_id},
+        {"$set": {
+            "category_id": confirmation.category_id,
+            "category_name": category_doc['name'],
+            "is_organized": True,
+            "organized_at": datetime.utcnow()
+        }}
+    )
+    
+    return {
+        "message": f"File organized to {category_doc['name']}",
+        "action": confirmation.action,
+        "file_id": confirmation.file_id,
+        "category": category_doc['name']
+    }
+
+@api_router.post("/organize/batch")
+async def organize_files_batch(request: BulkOrganizeRequest):
+    """Organize multiple files at once"""
+    results = []
+    for file_conf in request.files:
+        try:
+            result = await organize_file(file_conf)
+            results.append({"success": True, **result})
+        except HTTPException as e:
+            results.append({"success": False, "file_id": file_conf.file_id, "error": e.detail})
+    return {"results": results}
+
+# File history endpoints
+@api_router.get("/files", response_model=List[FileMetadata])
+async def get_files(organized: Optional[bool] = None, category_id: Optional[str] = None):
+    """Get files with optional filters"""
+    query = {}
+    if organized is not None:
+        query["is_organized"] = organized
+    if category_id:
+        query["category_id"] = category_id
+    
+    files = await db.files.find(query).sort("created_at", -1).to_list(1000)
+    return [FileMetadata(**f) for f in files]
+
+@api_router.get("/files/{file_id}", response_model=FileMetadata)
+async def get_file(file_id: str):
+    """Get a specific file"""
+    file_doc = await db.files.find_one({"id": file_id})
+    if not file_doc:
+        raise HTTPException(status_code=404, detail="File not found")
+    return FileMetadata(**file_doc)
+
+@api_router.delete("/files/{file_id}")
+async def delete_file(file_id: str):
+    """Delete a file record"""
+    result = await db.files.delete_one({"id": file_id})
+    if result.deleted_count == 0:
+        raise HTTPException(status_code=404, detail="File not found")
+    return {"message": "File record deleted"}
+
+# Stats endpoint
+@api_router.get("/stats")
+async def get_stats():
+    """Get organization statistics"""
+    total_files = await db.files.count_documents({})
+    organized_files = await db.files.count_documents({"is_organized": True})
+    
+    # Files by category
+    pipeline = [
+        {"$match": {"is_organized": True}},
+        {"$group": {"_id": "$category_name", "count": {"$sum": 1}}}
+    ]
+    by_category = await db.files.aggregate(pipeline).to_list(100)
+    
+    # Files by type
+    pipeline = [
+        {"$group": {"_id": "$file_type", "count": {"$sum": 1}}}
+    ]
+    by_type = await db.files.aggregate(pipeline).to_list(100)
+    
+    return {
+        "total_files": total_files,
+        "organized_files": organized_files,
+        "pending_files": total_files - organized_files,
+        "by_category": {item['_id']: item['count'] for item in by_category if item['_id']},
+        "by_type": {item['_id']: item['count'] for item in by_type if item['_id']}
+    }
+
+# Include the router in the main app
+app.include_router(api_router)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_credentials=True,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+@app.on_event("shutdown")
+async def shutdown_db_client():
+    client.close()
