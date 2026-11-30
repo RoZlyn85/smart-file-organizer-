@@ -16,7 +16,7 @@ export default function RootLayout() {
         <ScrollView contentContainerStyle={{padding:24, gap:12, backgroundColor:'#0f172a', flexGrow:1, justifyContent:'center'}}>
           <Text style={{color:'white',fontSize:24}}>AI Provider Setup</Text>
           <Text style={{color:'white'}}>Choose an endpoint and enter your free-tier model and API key. Credentials are held in memory for this session only.</Text>
-          {['https://api.groq.com/openai/v1','https://generativelanguage.googleapis.com/v1beta/openai','https://openrouter.ai/api/v1','https://api.openai.com/v1'].map(url=><Button key={url} title={url} onPress={()=>setBase(url)}/>)}
+          {['https://api.groq.com/openai/v1','https://generativelanguage.googleapis.com/v1beta/openai','https://openrouter.ai/api/v1','https://api.openai.com/v1','https://api.xkiro.com/v1'].map(url=><Button key={url} title={url} onPress={()=>setBase(url)}/>)}
           <TextInput value={base} onChangeText={setBase} autoCapitalize="none" style={{backgroundColor:'white',padding:12}} placeholder="API base URL"/>
           <TextInput value={model} onChangeText={setModel} autoCapitalize="none" style={{backgroundColor:'white',padding:12}} placeholder="Model ID"/>
           <TextInput value={key} onChangeText={setKey} secureTextEntry autoCapitalize="none" style={{backgroundColor:'white',padding:12}} placeholder="API key"/>
