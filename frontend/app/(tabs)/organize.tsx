@@ -38,6 +38,7 @@ interface AnalysisResult {
 export default function OrganizeScreen() {
   const router = useRouter();
   const [selectedFiles, setSelectedFiles] = useState<SelectedFile[]>([]);
+  const [pauseMessage, setPauseMessage] = useState('');
   const [analyzing, setAnalyzing] = useState(false);
   const [currentFile, setCurrentFile] = useState<string>('');
   const [results, setResults] = useState<AnalysisResult[]>([]);
@@ -58,6 +59,7 @@ export default function OrganizeScreen() {
         }));
         setSelectedFiles(files);
         setResults([]);
+        setPauseMessage('');
       }
     } catch (error) {
       console.error('Error picking files:', error);
@@ -80,8 +82,9 @@ export default function OrganizeScreen() {
       return;
     }
 
+    setPauseMessage('');
     setAnalyzing(true);
-    const analysisResults: AnalysisResult[] = [];
+    const analysisResults: AnalysisResult[] = [...results];
 
     try {
       for (const file of selectedFiles) {
@@ -109,16 +112,14 @@ export default function OrganizeScreen() {
         if (response.ok) {
           const result = await response.json();
           analysisResults.push(result);
+          setResults([...analysisResults]);
+          setSelectedFiles(prev => prev.slice(1));
         } else {
-          console.error('Analysis failed for:', file.name);
-          analysisResults.push({
-            file_id: '',
-            name: file.name,
-            file_type: 'unknown',
-            suggested_category: 'Other',
-            summary: 'Analysis failed',
-            confidence: 0,
-          });
+          const error = await response.json().catch(() => ({}));
+          const wait = response.headers.get('Retry-After');
+          setCurrentFile('');
+          setPauseMessage((typeof error.detail === 'string' ? error.detail : 'Analysis paused') + (wait ? ' Retry after ' + wait + ' seconds.' : ''));
+          return;
         }
       }
 
@@ -134,7 +135,7 @@ export default function OrganizeScreen() {
       }
     } catch (error) {
       console.error('Error analyzing files:', error);
-      Alert.alert('Error', 'Failed to analyze files. Please check your connection and try again.');
+      setPauseMessage('Connection interrupted; queue paused. Check history before resuming if a request may have completed.');
     } finally {
       setAnalyzing(false);
       setCurrentFile('');
@@ -176,6 +177,7 @@ export default function OrganizeScreen() {
         <TouchableOpacity
           style={styles.pickerButton}
           onPress={pickFiles}
+          disabled={analyzing || results.length > 0}
           activeOpacity={0.8}
         >
           <View style={styles.pickerIcon}>
@@ -192,7 +194,8 @@ export default function OrganizeScreen() {
               <Text style={styles.filesSectionTitle}>
                 Selected Files ({selectedFiles.length})
               </Text>
-              <TouchableOpacity onPress={() => setSelectedFiles([])}>  
+              <TouchableOpacity disabled={analyzing}
+              onPress={() => { setSelectedFiles([]); setResults([]); setPauseMessage(''); }}>  
                 <Text style={styles.clearButton}>Clear All</Text>
               </TouchableOpacity>
             </View>
@@ -219,6 +222,7 @@ export default function OrganizeScreen() {
                 </View>
                 <TouchableOpacity
                   style={styles.removeButton}
+                  disabled={analyzing}
                   onPress={() => removeFile(index)}
                 >
                   <Ionicons name="close-circle" size={24} color="#ef4444" />
@@ -244,6 +248,7 @@ export default function OrganizeScreen() {
 
       </ScrollView>
 
+      {pauseMessage ? <Text style={{color:'#fbbf24', padding:16}}>{pauseMessage} Completed: {results.length}. Pending: {selectedFiles.length}.</Text> : null}
       {/* Analyze Button */}
       {selectedFiles.length > 0 && (
         <View style={styles.footer}>
@@ -269,7 +274,7 @@ export default function OrganizeScreen() {
               <>
                 <Ionicons name="sparkles" size={20} color="#fff" />
                 <Text style={styles.analyzeButtonText}>
-                  Analyze {selectedFiles.length} File{selectedFiles.length > 1 ? 's' : ''}
+                  {results.length ? 'Resume' : 'Analyze'} {selectedFiles.length} File{selectedFiles.length > 1 ? 's' : ''}
                 </Text>
               </>
             )}
