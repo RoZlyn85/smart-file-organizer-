@@ -11,6 +11,12 @@ import uuid
 from datetime import datetime
 import base64
 import httpx
+import asyncio
+import time
+import random
+import hashlib
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 import json
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
@@ -116,6 +122,84 @@ def get_file_type(mime_type: str) -> str:
     else:
         return 'other'
 
+
+# Single-worker test deployment: serialize inference and keep quota state in memory.
+_xlock = asyncio.Lock()
+_xstate = {}
+_xmodels = (0, set())
+
+def retry_delay(reply, attempt):
+    value = reply.headers.get('Retry-After')
+    if value:
+        try:
+            return max(0, float(value))
+        except ValueError:
+            try:
+                return max(0, parsedate_to_datetime(value).timestamp() - time.time())
+            except (ValueError, TypeError):
+                pass
+    return 2 ** attempt + random.random() * .3
+
+async def xkiro_call(http, base, headers, payload):
+    global _xmodels
+    key = hashlib.sha256(headers['Authorization'].encode()).hexdigest()
+    async with _xlock:
+        state = _xstate.setdefault(key, {'checked': 0, 'remaining': 0, 'until': 0})
+        async def sync():
+            try:
+                res = await http.get(base + '/usage', headers=headers)
+                res.raise_for_status()
+                tokens = res.json()['free_tokens']
+                remaining = tokens['remaining']
+                if remaining is None and tokens['limit_per_day'] is not None:
+                    raise ValueError('Missing quota')
+                if remaining is not None and (type(remaining) is not int or remaining < 0):
+                    raise ValueError('Invalid quota')
+                state.update(checked=time.monotonic(), remaining=remaining, day=datetime.now(timezone.utc).date())
+            except Exception:
+                raise HTTPException(503, 'xKiro usage unavailable; queue paused')
+        if time.monotonic() - _xmodels[0] >= 300 or not _xmodels[1]:
+            res = await http.get(base + '/models')
+            if res.status_code != 200:
+                raise HTTPException(503, 'xKiro model catalog unavailable')
+            _xmodels = (time.monotonic(), {m['id'] for m in res.json()['data'] if m.get('access_tier') == 'free'})
+        if payload['model'] not in _xmodels[1]:
+            raise HTTPException(400, 'Select a free xKiro model')
+        # Conservative byte-based input estimate plus output and framing reserve.
+        reserve = len(json.dumps(payload, ensure_ascii=False).encode()) + payload['max_tokens'] + 512
+        for attempt in range(4):
+            if state['until'] > time.monotonic():
+                wait = state['until'] - time.monotonic()
+                if wait > 10:
+                    raise HTTPException(429, 'xKiro rate limit; resume after cooldown', headers={'Retry-After': str(int(wait)+1)})
+                await asyncio.sleep(wait)
+            if not state['checked'] or time.monotonic()-state['checked'] >= 60 or state.get('day') != datetime.now(timezone.utc).date():
+                await sync()
+            if state['remaining'] is not None and state['remaining'] < reserve:
+                await sync()
+                if state['remaining'] is not None and state['remaining'] < reserve:
+                    raise HTTPException(429, 'xKiro free-token allowance insufficient; queue paused')
+            reply = await http.post(base + '/chat/completions', headers=headers, json=payload)
+            if reply.status_code == 200:
+                used = reply.json().get('usage', {}).get('total_tokens')
+                if type(used) is int and used >= 0 and state['remaining'] is not None:
+                    state['remaining'] = max(0, state['remaining'] - used)
+                elif type(used) is not int:
+                    state['checked'] = 0
+                return reply
+            if reply.status_code not in (429, 500, 502, 503):
+                return reply
+            if reply.status_code == 429:
+                await sync()
+                if state['remaining'] is not None and state['remaining'] < reserve:
+                    raise HTTPException(429, 'xKiro free-token allowance insufficient; queue paused')
+            delay = retry_delay(reply, attempt)
+            state['until'] = time.monotonic() + delay
+            if attempt == 3 or delay > 10 or reply.headers.get('X-Should-Retry','').lower() == 'false':
+                raise HTTPException(reply.status_code, 'xKiro cooldown or retry limit; queue paused', headers={'Retry-After': str(int(delay)+1)})
+            await asyncio.sleep(delay)
+            state['checked'] = 0
+
 async def analyze_with_claude(file_name: str, file_type: str, content_text: str = None, categories: List[str] = None, is_transcription: bool = False, config: FileAnalysisRequest = None) -> dict:
     """Use Claude to analyze file content and suggest category"""
     try:
@@ -177,7 +261,9 @@ Available categories: {', '.join(available_categories)}
 Respond with JSON only."""
         
         async with httpx.AsyncClient(timeout=45, follow_redirects=False) as http:
-            reply = await http.post(base + '/chat/completions', headers={'Authorization': 'Bearer ' + api_key}, json={'model': config.ai_model, 'messages': [{'role':'system','content':system_msg},{'role':'user','content':prompt}], 'max_tokens': 350})
+            headers = {'Authorization': 'Bearer ' + api_key}
+            payload = {'model': config.ai_model, 'messages': [{'role':'system','content':system_msg},{'role':'user','content':prompt}], 'max_tokens': 350}
+            reply = await xkiro_call(http, base, headers, payload) if base == 'https://api.xkiro.com/v1' else await http.post(base + '/chat/completions', headers=headers, json=payload)
             if reply.status_code != 200:
                 raise HTTPException(429 if reply.status_code == 429 else 502, 'AI provider rejected request')
             response = reply.json()['choices'][0]['message']['content']
@@ -201,7 +287,7 @@ Respond with JSON only."""
         raise
     except Exception as e:
         logger.error('AI analysis failed')
-        return {"category": "Other", "summary": f"Unable to analyze: {file_name}", "confidence": 0.0}
+        raise HTTPException(502, 'AI analysis failed; queue paused')
 
 # ============ Routes ============
 
