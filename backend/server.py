@@ -158,7 +158,7 @@ async def xkiro_call(http, base, headers, payload):
                     raise ValueError('Invalid quota')
                 state.update(checked=time.monotonic(), remaining=remaining, day=datetime.now(timezone.utc).date())
             except Exception:
-                raise HTTPException(503, 'xKiro usage unavailable; queue paused')
+                raise HTTPException(503, 'xKiro usage lookup failed; check key and quota endpoint')
         if time.monotonic() - _xmodels[0] >= 300 or not _xmodels[1]:
             res = await http.get(base + '/models')
             if res.status_code != 200:
@@ -277,7 +277,7 @@ Respond with JSON only."""
             payload = {'model': config.ai_model, 'messages': [{'role':'system','content':system_msg},{'role':'user','content':prompt}], 'max_tokens': 350}
             reply = await xkiro_call(http, base, headers, payload) if base == 'https://api.xkiro.com/v1' else await http.post(base + '/chat/completions', headers=headers, json=payload)
             if reply.status_code != 200:
-                raise HTTPException(429 if reply.status_code == 429 else 502, 'AI provider rejected request')
+                raise HTTPException(429 if reply.status_code == 429 else 502, f'AI provider rejected request (HTTP {reply.status_code})')
             choice = reply.json()['choices'][0]
             if choice.get('finish_reason') == 'length':
                 raise HTTPException(422, 'AI response truncated')
@@ -364,7 +364,10 @@ async def analyze_file(request: FileAnalysisRequest):
     file_type = get_file_type(request.mime_type)
     
     # Get available categories
-    categories = await db.categories.find().to_list(100)
+    try:
+        categories = await db.categories.find().to_list(100)
+    except PyMongoError:
+        raise HTTPException(503, 'MongoDB category lookup failed; check Atlas connectivity and database permissions')
     category_names = [cat['name'] for cat in categories] if categories else None
     
     # Determine content to analyze

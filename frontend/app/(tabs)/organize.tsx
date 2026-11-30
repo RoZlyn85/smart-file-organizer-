@@ -125,7 +125,7 @@ export default function OrganizeScreen() {
           const error = await response.json().catch(() => ({}));
           const wait = response.headers.get('Retry-After');
           setCurrentFile('');
-          setPauseMessage((typeof error.detail === 'string' ? error.detail : 'Analysis paused') + (wait ? ' Retry after ' + wait + ' seconds.' : ''));
+          setPauseMessage((typeof error.detail === 'string' ? error.detail : 'Analysis paused (HTTP ' + response.status + ')') + (wait ? ' Retry after ' + wait + ' seconds.' : ''));
           return;
         }
       }
@@ -173,7 +173,7 @@ export default function OrganizeScreen() {
   };
 
   return (
-    <SafeAreaView style={styles.container}>
+    <SafeAreaView style={styles.container} edges={['top','left','right']}>
       <View style={styles.header}>
         <Text style={styles.title}>Organize Files</Text>
         <Text style={styles.subtitle}>Select files to analyze with AI</Text>
@@ -255,10 +255,11 @@ export default function OrganizeScreen() {
 
       </ScrollView>
 
-      {pauseMessage ? <Text style={{color:'#fbbf24', padding:16}}>{pauseMessage} Completed: {results.length}. Pending: {selectedFiles.length}.</Text> : null}
+
       {/* Analyze Button */}
       {selectedFiles.length > 0 && (
         <View style={styles.footer}>
+          {pauseMessage ? <ScrollView style={{maxHeight:100}}><Text selectable style={{color:"#fbbf24", paddingBottom:12}}>{pauseMessage} Completed: {results.length}. Pending: {selectedFiles.length}.</Text></ScrollView> : null}
           <TouchableOpacity
             style={[styles.analyzeButton, analyzing && styles.analyzeButtonDisabled]}
             onPress={analyzeFiles}
@@ -399,7 +400,7 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     padding: 16,
     marginTop: 24,
-    marginBottom: 100,
+    marginBottom: 16,
   },
   infoContent: {
     flex: 1,
@@ -417,13 +418,10 @@ const styles = StyleSheet.create({
     lineHeight: 20,
   },
   footer: {
-    position: 'absolute',
-    bottom: 0,
-    left: 0,
-    right: 0,
+    flexShrink: 0,
     backgroundColor: '#0f172a',
     padding: 20,
-    paddingBottom: 30,
+    paddingBottom: 12,
     borderTopWidth: 1,
     borderTopColor: '#1e293b',
   },
