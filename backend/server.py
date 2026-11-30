@@ -13,7 +13,8 @@ import base64
 import httpx
 import json
 from fastapi.staticfiles import StaticFiles
-from fastapi import Request
+from fastapi.responses import FileResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -420,4 +421,12 @@ async def shutdown_db_client():
 # Serve the exported web application from the same container.
 web_dir = ROOT_DIR / 'web'
 if web_dir.is_dir():
-    app.mount('/', StaticFiles(directory=web_dir, html=True), name='web')
+    class SPAFiles(StaticFiles):
+        async def get_response(self, path, scope):
+            try:
+                return await super().get_response(path, scope)
+            except StarletteHTTPException as exc:
+                if exc.status_code == 404 and not path.startswith('api/') and '.' not in Path(path).name:
+                    return FileResponse(web_dir / 'index.html')
+                raise
+    app.mount('/', SPAFiles(directory=web_dir, html=True), name='web')
