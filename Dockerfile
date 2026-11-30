@@ -1,7 +1,7 @@
 FROM node:22-bookworm-slim AS build
 WORKDIR /app
-COPY frontend/package.json frontend/yarn.lock ./
-RUN yarn install --non-interactive --frozen-lockfile
+COPY frontend/package.json ./
+RUN yarn install --non-interactive
 COPY frontend/ ./
 ENV EXPO_PUBLIC_BACKEND_URL=""
 RUN yarn build && test -f dist/index.html
