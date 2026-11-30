@@ -145,7 +145,7 @@ IMPORTANT:
 - Summary should indicate this is based on filename only
 - Be honest that you cannot determine actual content"""
         
-        allowed = {'https://api.groq.com/openai/v1', 'https://generativelanguage.googleapis.com/v1beta/openai', 'https://openrouter.ai/api/v1', 'https://api.openai.com/v1'}
+        allowed = {'https://api.groq.com/openai/v1', 'https://generativelanguage.googleapis.com/v1beta/openai', 'https://openrouter.ai/api/v1', 'https://api.openai.com/v1', 'https://api.xkiro.com/v1'}
         base = config.ai_base_url.rstrip('/')
         if base not in allowed:
             raise HTTPException(400, 'Unsupported provider endpoint')
