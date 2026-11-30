@@ -10,7 +10,10 @@ from typing import List, Optional
 import uuid
 from datetime import datetime
 import base64
-from emergentintegrations.llm.chat import LlmChat, UserMessage
+import httpx
+import json
+from fastapi.staticfiles import StaticFiles
+from fastapi import Request
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -18,7 +21,7 @@ load_dotenv(ROOT_DIR / '.env')
 # MongoDB connection
 mongo_url = os.environ['MONGO_URL']
 client = AsyncIOMotorClient(mongo_url)
-db = client[os.environ['DB_NAME']]
+db = client[os.environ.get('DB_NAME', 'file_organizer')]
 
 # Create the main app
 app = FastAPI()
@@ -70,6 +73,9 @@ class FileAnalysisRequest(BaseModel):
     content_base64: Optional[str] = None  # Base64 content for documents
     content_text: Optional[str] = None  # Plain text content (for text files or transcriptions)
     original_path: str
+    ai_base_url: str = ''
+    ai_model: str = ''
+    ai_api_key: str = ''
 
 class FileAnalysisResponse(BaseModel):
     file_id: str
@@ -109,14 +115,12 @@ def get_file_type(mime_type: str) -> str:
     else:
         return 'other'
 
-async def analyze_with_claude(file_name: str, file_type: str, content_text: str = None, categories: List[str] = None, is_transcription: bool = False) -> dict:
+async def analyze_with_claude(file_name: str, file_type: str, content_text: str = None, categories: List[str] = None, is_transcription: bool = False, config: FileAnalysisRequest = None) -> dict:
     """Use Claude to analyze file content and suggest category"""
     try:
-        api_key = os.environ.get('EMERGENT_LLM_KEY')
+        api_key = config.ai_api_key if config else ''
         if not api_key:
-            logger.error("EMERGENT_LLM_KEY not found")
-            return {"category": "Other", "summary": "Unable to analyze - API key missing", "confidence": 0.0}
-        
+            raise HTTPException(400, 'AI configuration required')
         # Different system messages based on whether we have actual content
         if content_text and len(content_text.strip()) > 10:
             system_msg = """You are a smart file organizer AI. Your job is to analyze file content and suggest the best category for organization.
@@ -140,11 +144,10 @@ IMPORTANT:
 - Summary should indicate this is based on filename only
 - Be honest that you cannot determine actual content"""
         
-        chat = LlmChat(
-            api_key=api_key,
-            session_id=f"file-analysis-{uuid.uuid4()}",
-            system_message=system_msg
-        ).with_model("anthropic", "claude-sonnet-4-5-20250929")
+        allowed = {'https://api.groq.com/openai/v1', 'https://generativelanguage.googleapis.com/v1beta/openai', 'https://openrouter.ai/api/v1', 'https://api.openai.com/v1'}
+        base = config.ai_base_url.rstrip('/')
+        if base not in allowed:
+            raise HTTPException(400, 'Unsupported provider endpoint')
         
         available_categories = categories if categories else ["Work", "Personal", "Taxes", "Auto", "Medical", "Travel", "Finance", "Other"]
         
@@ -172,8 +175,11 @@ Available categories: {', '.join(available_categories)}
 
 Respond with JSON only."""
         
-        user_message = UserMessage(text=prompt)
-        response = await chat.send_message(user_message)
+        async with httpx.AsyncClient(timeout=45, follow_redirects=False) as http:
+            reply = await http.post(base + '/chat/completions', headers={'Authorization': 'Bearer ' + api_key}, json={'model': config.ai_model, 'messages': [{'role':'system','content':system_msg},{'role':'user','content':prompt}], 'max_tokens': 350})
+            if reply.status_code != 200:
+                raise HTTPException(429 if reply.status_code == 429 else 502, 'AI provider rejected request')
+            response = reply.json()['choices'][0]['message']['content']
         
         # Parse response
         import json
@@ -187,11 +193,13 @@ Respond with JSON only."""
             result = json.loads(response_text)
             return result
         except json.JSONDecodeError:
-            logger.error(f"Failed to parse Claude response: {response}")
+            logger.error('Failed to parse AI response')
             return {"category": "Other", "summary": f"File: {file_name}", "confidence": 0.5}
             
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"Claude analysis error: {str(e)}")
+        logger.error('AI analysis failed')
         return {"category": "Other", "summary": f"Unable to analyze: {file_name}", "confidence": 0.0}
 
 # ============ Routes ============
@@ -262,7 +270,7 @@ async def analyze_file(request: FileAnalysisRequest):
             content_text = None
     
     # Analyze with Claude
-    analysis = await analyze_with_claude(request.name, file_type, content_text, category_names, is_transcription)
+    analysis = await analyze_with_claude(request.name, file_type, content_text, category_names, is_transcription, request)
     
     # Save file metadata
     file_meta = FileMetadata(
@@ -399,7 +407,7 @@ app.include_router(api_router)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_credentials=True,
+    allow_credentials=False,
     allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
@@ -408,3 +416,8 @@ app.add_middleware(
 @app.on_event("shutdown")
 async def shutdown_db_client():
     client.close()
+
+# Serve the exported web application from the same container.
+web_dir = ROOT_DIR / 'web'
+if web_dir.is_dir():
+    app.mount('/', StaticFiles(directory=web_dir, html=True), name='web')
