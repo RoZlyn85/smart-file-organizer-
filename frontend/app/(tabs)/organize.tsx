@@ -92,7 +92,14 @@ export default function OrganizeScreen() {
         
         let contentText: string | null = null;
         if (file.mimeType.startsWith('text/') || /\.(txt|md|csv|log|json|xml)$/i.test(file.name)) {
-          contentText = await readTextContent(file.uri);
+          try {
+            contentText = await readTextContent(file.uri);
+          } catch {
+            analysisResults.push({file_id:'', name:file.name, file_type:'unknown', suggested_category:'Other', summary:'Unreadable file; skipped', confidence:0});
+            setResults([...analysisResults]);
+            setSelectedFiles(prev => prev.slice(1));
+            continue;
+          }
         }
         const response = await fetch(`${BACKEND_URL}/api/analyze`, {
           method: 'POST',
@@ -130,7 +137,7 @@ export default function OrganizeScreen() {
       if (analysisResults.length > 0) {
         router.push({
           pathname: '/confirm',
-          params: { results: JSON.stringify(analysisResults) },
+          params: { results: JSON.stringify(analysisResults.filter(item => item.file_id)) },
         });
       }
     } catch (error) {
