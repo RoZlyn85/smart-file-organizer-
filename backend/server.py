@@ -16,6 +16,7 @@ import time
 import random
 import hashlib
 from datetime import timezone
+from pymongo.errors import PyMongoError
 from email.utils import parsedate_to_datetime
 import json
 from fastapi.staticfiles import StaticFiles
@@ -27,7 +28,7 @@ load_dotenv(ROOT_DIR / '.env')
 
 # MongoDB connection
 mongo_url = os.environ['MONGO_URL']
-client = AsyncIOMotorClient(mongo_url)
+client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=5000, maxPoolSize=5)
 db = client[os.environ.get('DB_NAME', 'file_organizer')]
 
 # Create the main app
@@ -179,8 +180,19 @@ async def xkiro_call(http, base, headers, payload):
                 await sync()
                 if state['remaining'] is not None and state['remaining'] < reserve:
                     raise HTTPException(429, 'xKiro free-token allowance insufficient; queue paused')
-            reply = await http.post(base + '/chat/completions', headers=headers, json=payload)
+            try:
+                reply = await http.post(base + '/chat/completions', headers=headers, json=payload)
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+                if attempt == 3:
+                    raise HTTPException(503, 'Provider connection unavailable')
+                await asyncio.sleep(2 ** attempt)
+                continue
+            except httpx.TimeoutException:
+                state['checked'] = 0
+                raise HTTPException(504, 'Provider completion uncertain; queue paused')
             if reply.status_code == 200:
+                if reply.headers.get('x-ratelimit-remaining-requests') == '0':
+                    state['until'] = time.monotonic() + 60
                 used = reply.json().get('usage', {}).get('total_tokens')
                 if type(used) is int and used >= 0 and state['remaining'] is not None:
                     state['remaining'] = max(0, state['remaining'] - used)
@@ -266,7 +278,10 @@ Respond with JSON only."""
             reply = await xkiro_call(http, base, headers, payload) if base == 'https://api.xkiro.com/v1' else await http.post(base + '/chat/completions', headers=headers, json=payload)
             if reply.status_code != 200:
                 raise HTTPException(429 if reply.status_code == 429 else 502, 'AI provider rejected request')
-            response = reply.json()['choices'][0]['message']['content']
+            choice = reply.json()['choices'][0]
+            if choice.get('finish_reason') == 'length':
+                raise HTTPException(422, 'AI response truncated')
+            response = choice['message']['content']
         
         # Parse response
         import json
@@ -278,10 +293,12 @@ Respond with JSON only."""
                 if response_text.startswith('json'):
                     response_text = response_text[4:]
             result = json.loads(response_text)
+            if not isinstance(result, dict) or not isinstance(result.get('category'), str) or not isinstance(result.get('summary'), str) or type(result.get('confidence')) not in (int, float) or not 0 <= result['confidence'] <= 1:
+                raise HTTPException(422, 'Invalid AI analysis response')
             return result
         except json.JSONDecodeError:
             logger.error('Failed to parse AI response')
-            return {"category": "Other", "summary": f"File: {file_name}", "confidence": 0.5}
+            raise HTTPException(422, 'Malformed or truncated AI response')
             
     except HTTPException:
         raise
@@ -294,6 +311,14 @@ Respond with JSON only."""
 @api_router.get("/")
 async def root():
     return {"message": "Smart File Organizer API", "version": "1.0.0"}
+
+@api_router.get("/health")
+async def health():
+    try:
+        await client.admin.command('ping')
+    except PyMongoError:
+        raise HTTPException(503, 'MongoDB unavailable; check URI and Atlas network access')
+    return {"status": "ok", "database": "connected"}
 
 # Categories endpoints
 @api_router.get("/categories", response_model=List[Category])
@@ -369,7 +394,14 @@ async def analyze_file(request: FileAnalysisRequest):
         summary=analysis.get('summary', ''),
         ai_suggested_category=analysis.get('category', 'Other')
     )
-    await db.files.insert_one(file_meta.dict())
+    for attempt in range(3):
+        try:
+            await db.files.update_one({'id': file_meta.id}, {'$setOnInsert': file_meta.dict()}, upsert=True)
+            break
+        except PyMongoError:
+            if attempt == 2:
+                raise HTTPException(503, 'Database write unavailable; queue paused')
+            await asyncio.sleep(2 ** attempt)
     
     return FileAnalysisResponse(
         file_id=file_meta.id,
