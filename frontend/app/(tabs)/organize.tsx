@@ -42,6 +42,7 @@ export default function OrganizeScreen() {
   const [analyzing, setAnalyzing] = useState(false);
   const [currentFile, setCurrentFile] = useState<string>('');
   const [results, setResults] = useState<AnalysisResult[]>([]);
+  const progress = React.useRef(new Map<string, {parts:string[], next:number, summaries:string[]}>());
   const pickFiles = async () => {
     try {
       const result = await DocumentPicker.getDocumentAsync({
@@ -57,6 +58,7 @@ export default function OrganizeScreen() {
           mimeType: asset.mimeType || 'application/octet-stream',
           size: asset.size || 0,
         }));
+        progress.current.clear();
         setSelectedFiles(files);
         setResults([]);
         setPauseMessage('');
@@ -72,8 +74,8 @@ export default function OrganizeScreen() {
   };
 
   const readTextContent = async (uri: string) => {
-    if (Platform.OS === 'web') return (await (await fetch(uri)).text()).slice(0,4000);
-    return (await FileSystem.readAsStringAsync(uri)).slice(0,4000);
+    if (Platform.OS === 'web') return (await (await fetch(uri)).text());
+    return (await FileSystem.readAsStringAsync(uri));
   };
 
   const analyzeFiles = async () => {
@@ -101,6 +103,42 @@ export default function OrganizeScreen() {
             continue;
           }
         }
+        const request = async (endpoint:string, text:string|null) => fetch(`${BACKEND_URL}/api/${endpoint}`, {
+          method:'POST', headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({name:file.name,mime_type:file.mimeType,size:file.size,original_path:file.name,content_text:text,...getAIConfig()})
+        });
+        const checked = async (response:Response) => {
+          if (!response.ok) {
+            const e = await response.json().catch(()=>({}));
+            throw new Error((typeof e.detail==='string'?e.detail:'HTTP '+response.status) + (response.headers.get('Retry-After')?' Retry after '+response.headers.get('Retry-After')+' seconds.':''));
+          }
+          return response.json();
+        };
+        if (contentText && contentText.length > 12000) {
+          let job = progress.current.get(file.uri);
+          if (!job) {
+            const chars = Array.from(contentText);
+            const parts:string[] = [];
+            for(let i=0;i<chars.length;i+=12000) parts.push(chars.slice(i,i+12000).join(''));
+            job={parts,next:0,summaries:[]};
+            progress.current.set(file.uri,job);
+          }
+          while(job.next < job.parts.length) {
+            setCurrentFile(file.name+' ('+(job.next+1)+'/'+job.parts.length+')');
+            const part = await checked(await request('summarize-chunk',job.parts[job.next]));
+            job.summaries.push(part.summary);
+            job.next++;
+          }
+          while(job.summaries.join('\n').length > 12000) {
+            const group:string[] = [];
+            let length=0;
+            for(const s of job.summaries) {if(group.length && length+s.length+1>12000) break; group.push(s); length+=s.length+1;}
+            if(group.length<2) throw new Error('Summary exceeds synthesis limit');
+            const reduced=await checked(await request('summarize-chunk',group.join('\n')));
+            job.summaries.splice(0,group.length,reduced.summary);
+          }
+          contentText=job.summaries.join('\n');
+        }
         const response = await fetch(`${BACKEND_URL}/api/analyze`, {
           method: 'POST',
           headers: {
@@ -118,6 +156,7 @@ export default function OrganizeScreen() {
 
         if (response.ok) {
           const result = await response.json();
+          progress.current.delete(file.uri);
           analysisResults.push(result);
           setResults([...analysisResults]);
           setSelectedFiles(prev => prev.slice(1));
@@ -142,7 +181,7 @@ export default function OrganizeScreen() {
       }
     } catch (error) {
       console.error('Error analyzing files:', error);
-      setPauseMessage('Connection interrupted; queue paused. Check history before resuming if a request may have completed.');
+      setPauseMessage(error instanceof Error ? error.message + ' Queue paused.' : 'Connection interrupted; queue paused.');
     } finally {
       setAnalyzing(false);
       setCurrentFile('');

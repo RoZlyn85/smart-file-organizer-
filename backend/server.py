@@ -256,7 +256,7 @@ File name: {file_name}
 File type: {file_type}
 
 {content_type}:
-{content_text[:4000]}
+{content_text}
 
 Available categories: {', '.join(available_categories)}
 
@@ -320,6 +320,30 @@ async def health():
         raise HTTPException(503, 'MongoDB unavailable; check URI and Atlas network access')
     return {"status": "ok", "database": "connected"}
 
+class ModelCatalogRequest(BaseModel):
+    ai_base_url: str
+    ai_api_key: str = ""
+
+@api_router.post("/models")
+async def provider_models(request: ModelCatalogRequest):
+    base = request.ai_base_url.rstrip("/")
+    allowed = {'https://api.groq.com/openai/v1', 'https://generativelanguage.googleapis.com/v1beta/openai', 'https://openrouter.ai/api/v1', 'https://api.openai.com/v1', 'https://api.xkiro.com/v1'}
+    if base not in allowed:
+        raise HTTPException(400, "Unsupported provider")
+    try:
+        async with httpx.AsyncClient(timeout=20, follow_redirects=False) as http:
+            headers = {} if base == 'https://api.xkiro.com/v1' else {'Authorization': 'Bearer ' + request.ai_api_key}
+            reply = await http.get(base + '/models', headers=headers)
+            reply.raise_for_status()
+            models = reply.json()['data']
+        if base == 'https://api.xkiro.com/v1':
+            models = [m for m in models if m.get('access_tier') == 'free']
+        elif base == 'https://openrouter.ai/api/v1':
+            models = [m for m in models if str(m.get('id','')).endswith(':free')]
+        return {"models": sorted({m['id'] for m in models if isinstance(m.get('id'),str)})}
+    except Exception:
+        raise HTTPException(502, "Model catalog unavailable")
+
 # Categories endpoints
 @api_router.get("/categories", response_model=List[Category])
 async def get_categories():
@@ -358,9 +382,18 @@ async def delete_category(category_id: str):
     return {"message": "Category deleted"}
 
 # File analysis endpoints
+@api_router.post("/summarize-chunk")
+async def summarize_chunk(request: FileAnalysisRequest):
+    if not request.content_text or len(request.content_text) > 12000:
+        raise HTTPException(400, "Chunk must contain 1 to 12000 characters")
+    result = await analyze_with_claude(request.name, get_file_type(request.mime_type), request.content_text, ["Other"], False, request)
+    return {"summary": result["summary"]}
+
 @api_router.post("/analyze", response_model=FileAnalysisResponse)
 async def analyze_file(request: FileAnalysisRequest):
     """Analyze a single file and suggest category"""
+    if request.content_text and len(request.content_text) > 12000:
+        raise HTTPException(413, "Split content into chunks before analysis")
     file_type = get_file_type(request.mime_type)
     
     # Get available categories

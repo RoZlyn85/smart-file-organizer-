@@ -44,6 +44,8 @@ export default function ConfirmScreen() {
   const [categories, setCategories] = useState<Category[]>([]);
   const [confirmations, setConfirmations] = useState<Record<string, FileConfirmation>>({});
   const [organizing, setOrganizing] = useState(false);
+  const [errorMessage, setErrorMessage] = useState('');
+  const leave = () => router.replace('/(tabs)/organize');
   const [expandedFile, setExpandedFile] = useState<string | null>(null);
 
   useEffect(() => {
@@ -119,6 +121,8 @@ export default function ConfirmScreen() {
   };
 
   const organizeFiles = async () => {
+    if (organizing) return;
+    setErrorMessage('');
     setOrganizing(true);
 
     try {
@@ -126,8 +130,8 @@ export default function ConfirmScreen() {
         (conf) => conf.selected_category_id
       );
 
-      if (filesToOrganize.length === 0) {
-        Alert.alert('Error', 'Please select categories for at least one file');
+      if (filesToOrganize.length === 0 || filesToOrganize.length !== results.length) {
+        setErrorMessage('Select a category for every file.');
         setOrganizing(false);
         return;
       }
@@ -150,22 +154,19 @@ export default function ConfirmScreen() {
         const result = await response.json();
         const successCount = result.results.filter((r: any) => r.success).length;
         
-        Alert.alert(
-          'Success',
-          `${successCount} file(s) organized successfully!`,
-          [
-            {
-              text: 'OK',
-              onPress: () => router.replace('/(tabs)'),
-            },
-          ]
-        );
+        if (successCount === filesToOrganize.length) {
+          router.replace('/(tabs)');
+        } else {
+          const done = new Set(result.results.filter((r: any) => r.success).map((r: any) => r.file_id));
+          setResults(prev => prev.filter(r => !done.has(r.file_id)));
+          setConfirmations(prev => Object.fromEntries(Object.entries(prev).filter(([id]) => !done.has(id))));
+          setErrorMessage('Some files failed. Retry the remaining files.');
+        }
       } else {
-        Alert.alert('Error', 'Failed to organize files');
+        setErrorMessage('Organization failed (HTTP ' + response.status + ').');
       }
     } catch (error) {
-      console.error('Error organizing files:', error);
-      Alert.alert('Error', 'Failed to organize files');
+      setErrorMessage('Connection interrupted. Retry to update the same records.');
     } finally {
       setOrganizing(false);
     }
@@ -204,7 +205,8 @@ export default function ConfirmScreen() {
       <View style={styles.header}>
         <TouchableOpacity
           style={styles.backButton}
-          onPress={() => router.back()}
+          onPress={leave}
+          disabled={organizing}
         >
           <Ionicons name="arrow-back" size={24} color="#f1f5f9" />
         </TouchableOpacity>
@@ -391,11 +393,13 @@ export default function ConfirmScreen() {
         ))}
       </ScrollView>
 
+      {!!errorMessage && <Text style={{color:'#fca5a5', paddingHorizontal:20}}>{errorMessage}</Text>}
       {/* Footer Actions */}
       <View style={styles.footer}>
         <TouchableOpacity
           style={styles.cancelButton}
-          onPress={() => router.back()}
+          onPress={leave}
+          disabled={organizing}
         >
           <Text style={styles.cancelButtonText}>Cancel</Text>
         </TouchableOpacity>
